@@ -127,8 +127,9 @@ function play(ch,idx){
   // 15 秒还没出画面就换线，不让用户干等
   stallTimer=setTimeout(()=>{if(v.readyState<3)failover('超时没出画面')},15000);
   v.onplaying=()=>clearTimeout(stallTimer);
-  if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=src;startPlay()}
-  else if(window.Hls&&Hls.isSupported()){
+  // Chrome 对 HLS 的 canPlayType 返回 maybe 但实际播不了，必须优先 hls.js；
+  // 原生播放只留给 Safari（hls.js 不支持时）
+  if(window.Hls&&Hls.isSupported()){
     hls=new Hls({maxBufferLength:30,manifestLoadingTimeOut:10000,levelLoadingTimeOut:10000,fragLoadingTimeOut:20000});
     hls.loadSource(src);hls.attachMedia(v);
     hls.on(Hls.Events.MANIFEST_PARSED,startPlay);
@@ -141,7 +142,8 @@ function play(ch,idx){
       if(d.type===Hls.ErrorTypes.MEDIA_ERROR){hls.recoverMediaError();return}
       failover('播放错误 '+d.details);
     });
-  }else nowEl.textContent='浏览器不支持 HLS，请用 M3U 订阅在播放器里打开';
+  }else if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=src;startPlay()}
+  else nowEl.textContent='浏览器不支持 HLS，请用 M3U 订阅在播放器里打开';
 }
 function renderLines(){
   linesEl.innerHTML='';
