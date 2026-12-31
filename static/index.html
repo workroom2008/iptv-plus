@@ -122,7 +122,8 @@ function play(ch,idx){
   clearTimeout(stallTimer);
   // 先静音自动播放（绕过浏览器自动播放限制），出画面后恢复声音
   v.muted=true;
-  const startPlay=()=>{v.play().then(()=>{v.muted=false}).catch(()=>{v.muted=true;v.play().catch(()=>{})})};
+  const startPlay=()=>{v.play().catch(()=>{})};
+  v.onclick=()=>{if(v.muted){v.muted=false}};
   // 15 秒还没出画面就换线，不让用户干等
   stallTimer=setTimeout(()=>{if(v.readyState<3)failover('超时没出画面')},15000);
   v.onplaying=()=>clearTimeout(stallTimer);
@@ -132,7 +133,11 @@ function play(ch,idx){
     hls.loadSource(src);hls.attachMedia(v);
     hls.on(Hls.Events.MANIFEST_PARSED,startPlay);
     hls.on(Hls.Events.ERROR,(e,d)=>{
-      if(!d.fatal)return;
+      if(!d.fatal){
+        if(d.details&&d.details.includes('Stalled'))
+          nowEl.innerHTML=`${current.name} 缓冲中…（${d.details}）`;
+        return;
+      }
       if(d.type===Hls.ErrorTypes.MEDIA_ERROR){hls.recoverMediaError();return}
       failover('播放错误 '+d.details);
     });

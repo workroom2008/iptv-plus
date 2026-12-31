@@ -166,9 +166,9 @@ def http_get(url, timeout=TEST_TIMEOUT, ua="", referer="", max_bytes=262144):
 
 def fetch_source(name, url):
     last_error = ""
-    for attempt in range(3):
+    for attempt in range(2):
         try:
-            _, _, _, body = http_get(url, timeout=30, max_bytes=8 * 1024 * 1024)
+            _, _, _, body = http_get(url, timeout=15, max_bytes=8 * 1024 * 1024)
             channels = parse_m3u(body.decode("utf-8", errors="ignore"), name)
             if channels:
                 return {"name": name, "url": url, "ok": True,
@@ -367,11 +367,14 @@ def refresh():
         state["progress"] = "正在拉取上游源…"
     try:
         sources_meta, all_channels = [], []
-        for name, url in sources_from_env():
-            meta, channels = fetch_source(name, url)
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(lambda nu: fetch_source(*nu),
+                                    sources_from_env()))
+        for meta, channels in results:
             sources_meta.append(meta)
             all_channels.extend(channels)
-            print(f"[iptv-plus] 源 {name}: {'OK' if meta['ok'] else '失败'} "
+            print(f"[iptv-plus] 源 {meta['name']}: "
+                  f"{'OK' if meta['ok'] else '失败'} "
                   f"{meta['channels']} 条 {meta['error']}", flush=True)
         merged = merge_candidates(all_channels)
         total_candidates = sum(len(e["candidates"]) for e in merged)
