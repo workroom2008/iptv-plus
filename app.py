@@ -27,7 +27,7 @@ REFRESH_HOURS = float(os.environ.get("REFRESH_HOURS", "6"))
 TEST_CONCURRENCY = int(os.environ.get("TEST_CONCURRENCY", "64"))
 TEST_TIMEOUT = float(os.environ.get("TEST_TIMEOUT", "5"))
 MAX_LINES = int(os.environ.get("MAX_LINES", "3"))
-MAX_CANDIDATES = int(os.environ.get("MAX_CANDIDATES", "6"))
+MAX_CANDIDATES = int(os.environ.get("MAX_CANDIDATES", "10"))
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
 DEFAULT_UA = ("Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 "
               "(KHTML, like Gecko) SamsungBrowser/4.0 TV Safari/537.36")
@@ -189,6 +189,63 @@ def first_segment_url(playlist_text, base_url):
     return None
 
 
+TS_STREAM_TYPES = {
+    0x1B: "h264", 0x24: "h265", 0x42: "avs", 0xD2: "avs2",
+    0x0F: "aac", 0x11: "aac", 0x03: "mp3", 0x04: "mp3",
+    0x81: "ac3", 0x87: "eac3", 0x06: "private",
+}
+
+
+def probe_ts_codecs(data):
+    """解析 TS 的 PAT/PMT，返回 (编码集合, 节目数)。浏览器只认 h264+aac 单节目。"""
+    if len(data) < 188 or data[0] != 0x47:
+        return set(), 0
+    pmt_pids, codecs = set(), set()
+    for off in range(0, len(data) - 187, 188):
+        pkt = data[off:off + 188]
+        if pkt[0] != 0x47:
+            continue
+        pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+        payload_start = pkt[1] & 0x40
+        adaptation = (pkt[3] >> 4) & 0x3
+        pos = 4
+        if adaptation in (2, 3):
+            pos += 1 + pkt[4]
+        if adaptation == 2 or pos >= 188:
+            continue
+        if payload_start:
+            pos += 1 + pkt[pos]
+        if pos >= 188:
+            continue
+        payload = pkt[pos:]
+        if pid == 0 and payload and payload[0] == 0x00:  # PAT
+            section_length = ((payload[1] & 0x0F) << 8) | payload[2]
+            end = min(3 + section_length - 4, len(payload))
+            for i in range(8, end - 3, 4):
+                program = (payload[i] << 8) | payload[i + 1]
+                if program:
+                    pmt_pids.add(((payload[i + 2] & 0x1F) << 8) | payload[i + 3])
+        elif pid in pmt_pids and payload and payload[0] == 0x02:  # PMT
+            section_length = ((payload[1] & 0x0F) << 8) | payload[2]
+            end = min(3 + section_length - 4, len(payload))
+            if end < 12:
+                continue
+            program_info_length = ((payload[10] & 0x0F) << 8) | payload[11]
+            i = 12 + program_info_length
+            while i + 5 <= end:
+                stream_type = payload[i]
+                es_info_length = ((payload[i + 3] & 0x0F) << 8) | payload[i + 4]
+                if stream_type in TS_STREAM_TYPES:
+                    codecs.add(TS_STREAM_TYPES[stream_type])
+                i += 5 + es_info_length
+    return codecs, len(pmt_pids)
+
+
+def browser_friendly(line):
+    codecs = set(line.get("codecs", []))
+    return "h264" in codecs and "aac" in codecs and line.get("programs", 1) <= 1
+
+
 def test_stream(cand):
     """实测一条线路：播放列表可达且第一个分片能下到数据才算可用。"""
     start = time.time()
@@ -211,13 +268,23 @@ def test_stream(cand):
                 seg = first_segment_url(b2.decode("utf-8", errors="ignore"), f2)
                 if not seg:
                     return None
+            seg_start = time.time()
             s3, _, _, b3 = http_get(seg, ua=cand.get("ua", ""),
-                                    referer=cand.get("referer", ""), max_bytes=65536)
+                                    referer=cand.get("referer", ""),
+                                    max_bytes=524288)
             if s3 != 200 or len(b3) < 1024:
                 return None
+            # 分片下载速度太慢的线路播起来必卡，直接淘汰
+            kbps = int(len(b3) * 8 / max(time.time() - seg_start, 0.01) / 1000)
+            if kbps < 600:
+                return None
+            codecs, programs = probe_ts_codecs(b3)
         elif len(body) < 1024:
             return None
-        return {**cand, "latency_ms": int((time.time() - start) * 1000)}
+        return {**cand, "latency_ms": int((time.time() - start) * 1000),
+                "kbps": locals().get("kbps", 0),
+                "codecs": sorted(locals().get("codecs", [])),
+                "programs": locals().get("programs", 0)}
     except Exception:  # noqa: BLE001
         return None
 
@@ -240,10 +307,17 @@ def merge_candidates(all_channels):
             entry["logo"] = c["logo"]
         entry["candidates"].append(c)
     for entry in by_name.values():
-        # IPv4 / https 优先测，提高命中率
-        entry["candidates"].sort(key=lambda c: (
-            "[" in c["url"], not c["url"].startswith("https://")))
-        entry["candidates"] = entry["candidates"][:MAX_CANDIDATES]
+        # 按来源轮询取候选，避免上限内全是某一个源的死线路；IPv6 排后
+        by_source = {}
+        for c in entry["candidates"]:
+            by_source.setdefault(c["source"], []).append(c)
+        picked = []
+        while len(picked) < MAX_CANDIDATES and any(by_source.values()):
+            for queue in by_source.values():
+                if queue and len(picked) < MAX_CANDIDATES:
+                    picked.append(queue.pop(0))
+        picked.sort(key=lambda c: "[" in c["url"])
+        entry["candidates"] = picked
     return sorted(by_name.values(), key=channel_sort_key)
 
 
@@ -318,18 +392,31 @@ def refresh():
                         passed += 1
                         results.setdefault(cand["name"], []).append(result)
             for entry in batch:
+                # 浏览器能播的（h264+aac 单节目）排前面，再按延迟
                 lines = sorted(results.get(entry["name"], []),
-                               key=lambda r: r["latency_ms"])[:MAX_LINES]
+                               key=lambda r: (not browser_friendly(r),
+                                              r["latency_ms"]))[:MAX_LINES]
                 if lines:
                     published.append({
                         "name": entry["name"], "group": entry["group"],
                         "logo": entry["logo"],
                         "lines": [{"url": l["url"], "latency_ms": l["latency_ms"],
+                                   "kbps": l.get("kbps", 0),
+                                   "codecs": l.get("codecs", []),
+                                   "programs": l.get("programs", 0),
                                    "source": l["source"], "ua": l.get("ua", ""),
                                    "referer": l.get("referer", "")} for l in lines],
                     })
             progress = f"实测中 {min(i + batch_size, len(merged))}/{len(merged)} 个频道"
-            publish(published, sources_meta, tested, passed, progress=progress)
+            # 已有完整列表时不发布半成品，避免刷新期间频道数暴跌；
+            # 首次启动没有缓存才边测边出
+            with state_lock:
+                has_existing = bool(state["channels"]) and state["updated_at"]
+            if has_existing:
+                with state_lock:
+                    state["progress"] = progress
+            else:
+                publish(published, sources_meta, tested, passed, progress=progress)
         publish(published, sources_meta, tested, passed)
         print(f"[iptv-plus] 刷新完成: {len(published)} 个可用频道, "
               f"测 {tested} 条通 {passed} 条", flush=True)

@@ -60,5 +60,18 @@ class TestMerge(unittest.TestCase):
         self.assertEqual(len(merged[0]["candidates"]), app.MAX_CANDIDATES)
 
 
+class TestCodecProbe(unittest.TestCase):
+    def test_garbage(self):
+        self.assertEqual(app.probe_ts_codecs(b"not ts"), (set(), 0))
+
+    def test_browser_friendly(self):
+        self.assertTrue(app.browser_friendly(
+            {"codecs": ["h264", "aac"], "programs": 1}))
+        self.assertFalse(app.browser_friendly(
+            {"codecs": ["h265", "aac"], "programs": 1}))
+        self.assertFalse(app.browser_friendly(
+            {"codecs": ["h264", "aac"], "programs": 3}))
+
+
 if __name__ == "__main__":
     unittest.main()
