@@ -1,0 +1,14 @@
+services:
+  iptv-plus:
+    image: ghcr.io/workroom2008/iptv-plus:latest
+    container_name: iptv-plus
+    ports:
+      - "18081:8080"
+    volumes:
+      - ./data:/data
+    environment:
+      - TZ=Asia/Shanghai
+      # - REFRESH_HOURS=6        # 自动刷新间隔（小时）
+      # - ADMIN_TOKEN=改成你的口令  # 设置后“立即刷新”需要带 X-Admin-Token
+      # - IPTV_SOURCES=https://example.com/a.m3u,https://example.com/b.m3u  # 自定义上游源
+    restart: unless-stopped

@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IPTV Plus 直播</title>
+<script src="/static/hls.min.js"></script>
+<style>
+  :root{--bg:#0e1116;--panel:#161b23;--line:#232b36;--text:#e8edf3;--muted:#8b98a9;--accent:#3fa9f5}
+  *{box-sizing:border-box} html,body{height:100%}
+  body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);display:flex;flex-direction:column}
+  header{display:flex;align-items:center;gap:12px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+  header h1{font-size:18px;margin:0;white-space:nowrap} header h1 span{color:var(--accent)}
+  #q{flex:1;min-width:140px;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--text);font-size:15px}
+  .btn{padding:8px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--text);cursor:pointer;font-size:14px;text-decoration:none;white-space:nowrap}
+  .btn:hover{border-color:var(--accent)}
+  #meta{color:var(--muted);font-size:13px;width:100%}
+  main{flex:1;display:flex;min-height:0}
+  aside{width:320px;border-right:1px solid var(--line);display:flex;flex-direction:column;background:var(--panel)}
+  #groups{display:flex;gap:6px;padding:10px;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+  #groups button{padding:6px 12px;border-radius:999px;border:1px solid var(--line);background:var(--bg);color:var(--text);cursor:pointer;font-size:14px}
+  #groups button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+  #list{flex:1;overflow:auto}
+  .ch{display:flex;align-items:center;gap:10px;width:100%;padding:10px 14px;background:none;border:0;border-bottom:1px solid var(--line);color:var(--text);cursor:pointer;text-align:left;font-size:15px}
+  .ch:hover,.ch.on{background:#1d2634}
+  .ch img{width:36px;height:36px;object-fit:contain;border-radius:6px;background:#fff2;flex:none}
+  .ch .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ch small{color:var(--muted);display:block;font-size:12px}
+  .fav{background:none;border:0;color:var(--muted);font-size:18px;cursor:pointer;padding:4px}
+  .fav.on{color:#ffc107}
+  #stage{flex:1;display:flex;flex-direction:column;min-width:0;background:#000}
+  video{flex:1;width:100%;min-height:0;background:#000}
+  #nowbar{display:flex;align-items:center;gap:10px;padding:10px 14px;background:var(--panel);flex-wrap:wrap}
+  #now{flex:1;min-width:160px;font-size:15px}
+  #now small{color:var(--muted);display:block;font-size:12px;word-break:break-all}
+  .line-btn{padding:6px 12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text);cursor:pointer}
+  .line-btn.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+  #empty{padding:24px;color:var(--muted);text-align:center}
+  @media(max-width:760px){main{flex-direction:column}#stage{order:1;height:42vh;flex:none}aside{order:2;width:100%;flex:1;min-height:0}}
+</style>
+</head>
+<body>
+<header>
+  <h1>IPTV <span>Plus</span></h1>
+  <input id="q" placeholder="搜索频道，如 CCTV、湖南、电影…">
+  <a class="btn" href="/live.m3u">M3U 订阅</a>
+  <button class="btn" id="copyBtn">复制订阅地址</button>
+  <button class="btn" id="refreshBtn">立即刷新源</button>
+  <div id="meta">加载中…</div>
+</header>
+<main>
+  <aside>
+    <div id="groups"></div>
+    <div id="list"><div id="empty">正在拉取并实测直播源，稍等…</div></div>
+  </aside>
+  <section id="stage">
+    <video id="v" controls autoplay playsinline></video>
+    <div id="nowbar">
+      <div id="now">点左侧频道播放<small>只显示在本机实测能通的频道；播放走服务端代理，不受跨域限制。某条线路卡住会自动切下一条。</small></div>
+      <div id="lines"></div>
+    </div>
+  </section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const listEl=$('list'),groupsEl=$('groups'),v=$('v'),nowEl=$('now'),linesEl=$('lines'),metaEl=$('meta');
+let channels=[],group='全部',current=null,lineIdx=0,hls=null,favs=new Set(JSON.parse(localStorage.getItem('iptv-favs')||'[]'));
+const b64e=s=>btoa(unescape(encodeURIComponent(s))).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+function proxyUrl(line){let u='/proxy?u='+b64e(line.url);if(line.ua)u+='&ua='+b64e(line.ua);if(line.referer)u+='&ref='+b64e(line.referer);return u}
+async function load(){
+  try{
+    const [ch,st]=await Promise.all([fetch('/api/channels').then(r=>r.json()),fetch('/api/status').then(r=>r.json())]);
+    channels=ch.channels;
+    metaEl.textContent=`可用频道 ${st.channels} 个 · 实测 ${st.tested} 条线路通 ${st.passed} 条 · 更新于 ${st.updated_at||'—'} · 每 ${st.refresh_hours} 小时自动刷新`+(st.refreshing?` · ${st.progress}`:'');
+    renderGroups();renderList();
+    if(st.refreshing)setTimeout(load,8000);
+  }catch(e){metaEl.textContent='加载失败：'+e}
+}
+function renderGroups(){
+  const gs=['全部','收藏',...new Set(channels.map(c=>c.group))];
+  groupsEl.innerHTML='';
+  gs.forEach(g=>{
+    const b=document.createElement('button');b.textContent=g;if(g===group)b.className='on';
+    b.onclick=()=>{group=g;renderGroups();renderList()};groupsEl.appendChild(b);
+  });
+}
+function renderList(){
+  const kw=$('q').value.trim();
+  const items=channels.filter(c=>
+    (group==='全部'||(group==='收藏'?favs.has(c.name):c.group===group))&&
+    (!kw||c.name.includes(kw)));
+  listEl.innerHTML=items.length?'':'<div id="empty">没有匹配频道</div>';
+  items.forEach(c=>{
+    const b=document.createElement('button');b.className='ch'+(current&&current.name===c.name?' on':'');
+    const best=c.lines[0];
+    b.innerHTML=`<img loading="lazy" src="${c.logo||''}" onerror="this.style.visibility='hidden'">
+      <span class="nm">${c.name}<small>${c.group} · ${c.lines.length} 条线路 · 最快 ${best?best.latency_ms:''}ms</small></span>`;
+    const f=document.createElement('span');f.className='fav'+(favs.has(c.name)?' on':'');f.textContent='★';
+    f.onclick=e=>{e.stopPropagation();favs.has(c.name)?favs.delete(c.name):favs.add(c.name);
+      localStorage.setItem('iptv-favs',JSON.stringify([...favs]));renderList()};
+    b.appendChild(f);
+    b.onclick=()=>play(c,0);
+    listEl.appendChild(b);
+  });
+}
+$('q').oninput=renderList;
+function play(ch,idx){
+  current=ch;lineIdx=idx;renderList();renderLines();
+  const line=ch.lines[idx];
+  nowEl.innerHTML=`正在播放：${ch.name}（线路 ${idx+1}/${ch.lines.length}，${line.latency_ms}ms）<small>${line.source}</small>`;
+  const src=proxyUrl(line);
+  if(hls){hls.destroy();hls=null}
+  if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=src;v.play().catch(()=>{})}
+  else if(window.Hls&&Hls.isSupported()){
+    hls=new Hls({maxBufferLength:30});
+    hls.loadSource(src);hls.attachMedia(v);
+    hls.on(Hls.Events.MANIFEST_PARSED,()=>v.play().catch(()=>{}));
+    hls.on(Hls.Events.ERROR,(e,d)=>{
+      if(d.fatal){
+        if(lineIdx+1<current.lines.length){nowEl.innerHTML=`线路 ${lineIdx+1} 失败，自动切下一条…`;play(current,lineIdx+1)}
+        else nowEl.innerHTML=`${current.name} 全部线路播放失败，稍后刷新源再试`;
+      }
+    });
+  }else nowEl.textContent='浏览器不支持 HLS，请用 M3U 订阅在播放器里打开';
+}
+function renderLines(){
+  linesEl.innerHTML='';
+  if(!current)return;
+  current.lines.forEach((l,i)=>{
+    const b=document.createElement('button');b.className='line-btn'+(i===lineIdx?' on':'');
+    b.textContent=`线路${i+1} ${l.latency_ms}ms`;
+    b.onclick=()=>play(current,i);linesEl.appendChild(b);
+  });
+}
+$('copyBtn').onclick=async()=>{
+  const url=location.origin+'/live.m3u';
+  try{await navigator.clipboard.writeText(url);$('copyBtn').textContent='已复制'}
+  catch(e){prompt('订阅地址',url)}
+  setTimeout(()=>$('copyBtn').textContent='复制订阅地址',1500);
+};
+$('refreshBtn').onclick=async()=>{
+  $('refreshBtn').textContent='刷新中…';
+  await fetch('/api/refresh',{method:'POST'}).catch(()=>{});
+  setTimeout(()=>{$('refreshBtn').textContent='立即刷新源';load()},2000);
+};
+load();
+</script>
+</body>
+</html>
