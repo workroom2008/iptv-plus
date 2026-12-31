@@ -24,8 +24,8 @@ VERSION = os.environ.get("APP_VERSION", "1.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 REFRESH_HOURS = float(os.environ.get("REFRESH_HOURS", "6"))
-TEST_CONCURRENCY = int(os.environ.get("TEST_CONCURRENCY", "64"))
-TEST_TIMEOUT = float(os.environ.get("TEST_TIMEOUT", "5"))
+TEST_CONCURRENCY = int(os.environ.get("TEST_CONCURRENCY", "16"))
+TEST_TIMEOUT = float(os.environ.get("TEST_TIMEOUT", "8"))
 MAX_LINES = int(os.environ.get("MAX_LINES", "3"))
 MAX_CANDIDATES = int(os.environ.get("MAX_CANDIDATES", "10"))
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
@@ -271,12 +271,12 @@ def test_stream(cand):
             seg_start = time.time()
             s3, _, _, b3 = http_get(seg, ua=cand.get("ua", ""),
                                     referer=cand.get("referer", ""),
-                                    max_bytes=524288)
+                                    max_bytes=262144)
             if s3 != 200 or len(b3) < 1024:
                 return None
             # 分片下载速度太慢的线路播起来必卡，直接淘汰
             kbps = int(len(b3) * 8 / max(time.time() - seg_start, 0.01) / 1000)
-            if kbps < 600:
+            if kbps < 800:
                 return None
             codecs, programs = probe_ts_codecs(b3)
         elif len(body) < 1024:
@@ -294,6 +294,8 @@ def merge_candidates(all_channels):
     by_name = {}
     seen_urls = set()
     for c in all_channels:
+        if any(k in c["name"] for k in ("支持作者", "公众号", "微信", "扫码", "打赏")):
+            continue
         if c["url"] in seen_urls:
             continue
         seen_urls.add(c["url"])
@@ -376,6 +378,16 @@ def refresh():
             print(f"[iptv-plus] 源 {meta['name']}: "
                   f"{'OK' if meta['ok'] else '失败'} "
                   f"{meta['channels']} 条 {meta['error']}", flush=True)
+        with state_lock:
+            previous = {c["name"]: c for c in state["channels"]}
+        for name, ch in previous.items():
+            for line in ch.get("lines", []):
+                all_channels.insert(0, {
+                    "name": name, "url": line["url"],
+                    "source": line.get("source", "上次可用"),
+                    "logo": ch.get("logo", ""), "group_title": ch.get("group", ""),
+                    "ua": line.get("ua", ""), "referer": line.get("referer", ""),
+                })
         merged = merge_candidates(all_channels)
         total_candidates = sum(len(e["candidates"]) for e in merged)
         print(f"[iptv-plus] 合并后 {len(merged)} 个频道, 待测 {total_candidates} 条线路",
@@ -398,7 +410,7 @@ def refresh():
                 # 浏览器能播的（h264+aac 单节目）排前面，再按延迟
                 lines = sorted(results.get(entry["name"], []),
                                key=lambda r: (not browser_friendly(r),
-                                              r["latency_ms"]))[:MAX_LINES]
+                                              -r.get("kbps", 0)))[:MAX_LINES]
                 if lines:
                     published.append({
                         "name": entry["name"], "group": entry["group"],
@@ -420,6 +432,35 @@ def refresh():
                     state["progress"] = progress
             else:
                 publish(published, sources_meta, tested, passed, progress=progress)
+        published_names = {c["name"] for c in published}
+        retry_entries = [e for e in merged if e["name"] not in published_names]
+        if retry_entries:
+            print(f"[iptv-plus] 复测 {len(retry_entries)} 个首轮全灭频道", flush=True)
+            with state_lock:
+                state["progress"] = f"复测 {len(retry_entries)} 个频道…"
+            jobs = [c for e in retry_entries for c in e["candidates"]]
+            results = {}
+            with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                for cand, result in zip(jobs, pool.map(test_stream, jobs)):
+                    tested += 1
+                    if result:
+                        passed += 1
+                        results.setdefault(cand["name"], []).append(result)
+            for entry in retry_entries:
+                lines = sorted(results.get(entry["name"], []),
+                               key=lambda r: (not browser_friendly(r),
+                                              -r.get("kbps", 0)))[:MAX_LINES]
+                if lines:
+                    published.append({
+                        "name": entry["name"], "group": entry["group"],
+                        "logo": entry["logo"],
+                        "lines": [{"url": l["url"], "latency_ms": l["latency_ms"],
+                                   "kbps": l.get("kbps", 0),
+                                   "codecs": l.get("codecs", []),
+                                   "programs": l.get("programs", 0),
+                                   "source": l["source"], "ua": l.get("ua", ""),
+                                   "referer": l.get("referer", "")} for l in lines],
+                    })
         publish(published, sources_meta, tested, passed)
         print(f"[iptv-plus] 刷新完成: {len(published)} 个可用频道, "
               f"测 {tested} 条通 {passed} 条", flush=True)
